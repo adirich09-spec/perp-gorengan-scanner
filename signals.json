@@ -1,72 +1,72 @@
 [
   {
-    "symbol": "SIUSDT",
-    "side": "LONG",
-    "score": 1335.82,
-    "sources": "CoinGecko",
-    "entry": 0.045715,
-    "sl": 0.033763,
-    "tp1": 0.063642,
-    "tp2": 0.075593
-  },
-  {
     "symbol": "FIGHTUSDT",
     "side": "LONG",
-    "score": 546.61,
+    "score": 594.35,
     "sources": "KuCoin-Perp+CoinGecko",
-    "entry": 0.012881,
-    "sl": 0.009903,
-    "tp1": 0.017347,
-    "tp2": 0.020325
-  },
-  {
-    "symbol": "RAINUSDT",
-    "side": "LONG",
-    "score": 155.87,
-    "sources": "CoinGecko+CoinPaprika",
-    "entry": 0.003146,
-    "sl": 0.002656,
-    "tp1": 0.003882,
-    "tp2": 0.004372
-  },
-  {
-    "symbol": "ROBOUSDT",
-    "side": "LONG",
-    "score": 130.12,
-    "sources": "OKX-Perp+KuCoin-Perp+CoinGecko",
-    "entry": 0.004179,
-    "sl": 0.003636,
-    "tp1": 0.004993,
-    "tp2": 0.005535
-  },
-  {
-    "symbol": "GRVTUSDT",
-    "side": "SHORT",
-    "score": 127.99,
-    "sources": "OKX-Perp+KuCoin-Perp+CoinGecko",
-    "entry": 0.09672,
-    "sl": 0.109446,
-    "tp1": 0.077631,
-    "tp2": 0.064905
+    "entry": 0.014525,
+    "sl": 0.010981,
+    "tp1": 0.01984,
+    "tp2": 0.023384
   },
   {
     "symbol": "OUSDT",
     "side": "SHORT",
-    "score": 105.84,
+    "score": 183.78,
     "sources": "OKX-Perp+KuCoin-Perp+CoinGecko+CoinPaprika",
-    "entry": 0.6871,
-    "sl": 0.763481,
-    "tp1": 0.572528,
-    "tp2": 0.496147
+    "entry": 0.5421,
+    "sl": 0.651821,
+    "tp1": 0.377519,
+    "tp2": 0.267798
   },
   {
-    "symbol": "ICNTUSDT",
+    "symbol": "RAINUSDT",
     "side": "LONG",
-    "score": 91.69,
+    "score": 173.69,
+    "sources": "CoinGecko+CoinPaprika",
+    "entry": 0.003254,
+    "sl": 0.002763,
+    "tp1": 0.003989,
+    "tp2": 0.004479
+  },
+  {
+    "symbol": "BASKETUSDT",
+    "side": "SHORT",
+    "score": 148.16,
+    "sources": "CoinGecko",
+    "entry": 0.00019,
+    "sl": 0.000228,
+    "tp1": 0.000133,
+    "tp2": 9.5e-05
+  },
+  {
+    "symbol": "BLURUSDT",
+    "side": "SHORT",
+    "score": 145.76,
+    "sources": "OKX-Perp+KuCoin-Perp+CoinGecko",
+    "entry": 0.00366,
+    "sl": 0.004209,
+    "tp1": 0.002836,
+    "tp2": 0.002287
+  },
+  {
+    "symbol": "GRVTUSDT",
+    "side": "SHORT",
+    "score": 133.76,
+    "sources": "OKX-Perp+KuCoin-Perp+CoinGecko",
+    "entry": 0.09638,
+    "sl": 0.110351,
+    "tp1": 0.075424,
+    "tp2": 0.061453
+  },
+  {
+    "symbol": "EULUSDT",
+    "side": "LONG",
+    "score": 118.79,
     "sources": "KuCoin-Perp+CoinGecko",
-    "entry": 0.3429,
-    "sl": 0.318345,
-    "tp1": 0.379732,
-    "tp2": 0.404287
+    "entry": 0.9619,
+    "sl": 0.878186,
+    "tp1": 1.087472,
+    "tp2": 1.171186
   }
 ]
