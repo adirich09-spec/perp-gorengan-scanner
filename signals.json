@@ -8,8 +8,8 @@
     "sl": 0.978904,
     "tp1": 1.497394,
     "tp2": 1.70479,
-    "generated_at": "11:20:00",
-    "generated_at_iso": "2026-12-02T11:20:00+08:00"
+    "generated_at": "11:28:40",
+    "generated_at_iso": "2026-12-02T11:28:40.950802+08:00"
   },
   {
     "symbol": "SANCUSDT",
@@ -20,67 +20,7 @@
     "sl": 0.063563,
     "tp1": 0.086451,
     "tp2": 0.095606,
-    "generated_at": "11:20:00",
-    "generated_at_iso": "2026-12-02T11:20:00+08:00"
-  },
-  {
-    "symbol": "ACTUSDT",
-    "side": "SHORT",
-    "score": 112.55,
-    "sources": "OKX-Perp+CoinGecko",
-    "entry": 0.007039,
-    "sl": 0.00786,
-    "tp1": 0.005807,
-    "tp2": 0.004986,
-    "generated_at": "11:20:00",
-    "generated_at_iso": "2026-12-02T11:20:00+08:00"
-  },
-  {
-    "symbol": "BTWUSDT",
-    "side": "LONG",
-    "score": 109.42,
-    "sources": "OKX-Perp+KuCoin-Perp+CoinPaprika",
-    "entry": 2.222573,
-    "sl": 2.01138,
-    "tp1": 2.539363,
-    "tp2": 2.750556,
-    "generated_at": "11:20:00",
-    "generated_at_iso": "2026-12-02T11:20:00+08:00"
-  },
-  {
-    "symbol": "SWARMSUSDT",
-    "side": "SHORT",
-    "score": 99.8,
-    "sources": "KuCoin-Perp+CoinGecko",
-    "entry": 0.007523,
-    "sl": 0.008456,
-    "tp1": 0.006124,
-    "tp2": 0.005191,
-    "generated_at": "11:20:00",
-    "generated_at_iso": "2026-12-02T11:20:00+08:00"
-  },
-  {
-    "symbol": "NESUSDT",
-    "side": "LONG",
-    "score": 98.26,
-    "sources": "OKX-Perp+KuCoin-Perp",
-    "entry": 0.36016,
-    "sl": 0.325689,
-    "tp1": 0.411867,
-    "tp2": 0.446338,
-    "generated_at": "11:20:00",
-    "generated_at_iso": "2026-12-02T11:20:00+08:00"
-  },
-  {
-    "symbol": "VANAUSDT",
-    "side": "LONG",
-    "score": 94.7,
-    "sources": "OKX-Perp+KuCoin-Perp+CoinGecko",
-    "entry": 0.625,
-    "sl": 0.555952,
-    "tp1": 0.728572,
-    "tp2": 0.79762,
-    "generated_at": "11:20:00",
-    "generated_at_iso": "2026-12-02T11:20:00+08:00"
+    "generated_at": "11:28:40",
+    "generated_at_iso": "2026-12-02T11:28:40.950802+08:00"
   }
 ]
