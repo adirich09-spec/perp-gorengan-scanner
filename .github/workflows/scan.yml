@@ -21,7 +21,10 @@ jobs:
           python-version: "3.11"
 
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: |
+          if [ -f requirements.txt ]; then
+            pip install -r requirements.txt
+          fi
 
       - name: Run scanner
         run: python scanner.py
@@ -34,6 +37,6 @@ jobs:
           if git diff --staged --quiet; then
             echo "Tidak ada perubahan pada signals.json"
           else
-            git commit -m "Update signals.json"
+            git commit -m "Update signals.json [skip ci]"
             git push
           fi
