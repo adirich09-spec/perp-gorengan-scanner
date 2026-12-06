@@ -4,17 +4,16 @@ import time
 from datetime import datetime, timezone, timedelta
 from typing import Any, Dict, List, Optional
 import urllib.request
-import urllib.error
 
 WITA = timezone(timedelta(hours=8))
 
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (compatible; PerpScanner/2.0)",
+    "User-Agent": "Mozilla/5.0 (compatible; PerpScanner/2.1)",
     "Accept": "application/json",
 }
 
 
-def fetch_json(url: str, timeout: int = 15) -> Optional[Any]:
+def fetch_json(url: str, timeout: int = 12) -> Optional[Any]:
     try:
         req = urllib.request.Request(url, headers=HEADERS)
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -79,14 +78,70 @@ def fetch_okx_perp() -> Dict[str, Dict[str, Any]]:
 
 def fetch_okx_funding_map(top_bases: List[str]) -> Dict[str, float]:
     funding_map: Dict[str, float] = {}
-    for base in top_bases[:20]:
+    for base in top_bases[:15]:
         url = f"https://www.okx.com/api/v5/public/funding-rate?instId={base}-USDT-SWAP"
         res = fetch_json(url, timeout=8)
         if res and res.get("data"):
             fr = safe_float(res["data"][0].get("fundingRate"), 0.0) * 100.0
             funding_map[base] = fr
-        time.sleep(0.08)
+        time.sleep(0.06)
     return funding_map
+
+
+def fetch_okx_orderbook_obi(top_bases: List[str]) -> Dict[str, float]:
+    """
+    Menghitung Order Book Imbalance (OBI) = (Bid - Ask) / (Bid + Ask)
+    pada 20 level teratas OKX SWAP. Nilai mendekati +1 = tekanan bid besar,
+    mendekati -1 = tekanan ask besar.
+    """
+    obi_map: Dict[str, float] = {}
+    for base in top_bases[:15]:
+        url = f"https://www.okx.com/api/v5/market/books?instId={base}-USDT-SWAP&sz=20"
+        res = fetch_json(url, timeout=8)
+        if res and res.get("data"):
+            book = res["data"][0]
+            bids = book.get("bids", [])
+            asks = book.get("asks", [])
+            bid_notional = sum(safe_float(b[0]) * safe_float(b[1]) for b in bids if len(b) >= 2)
+            ask_notional = sum(safe_float(a[0]) * safe_float(a[1]) for a in asks if len(a) >= 2)
+            total = bid_notional + ask_notional
+            if total > 0:
+                obi_map[base] = round((bid_notional - ask_notional) / total, 3)
+        time.sleep(0.06)
+    return obi_map
+
+
+def fetch_okx_candle_wick(top_bases: List[str]) -> Dict[str, str]:
+    """
+    Membaca candle 15m terakhir dari OKX untuk mendeteksi upper wick / lower wick
+    yang sering muncul saat fase distribusi atau pullback/sweep.
+    """
+    wick_map: Dict[str, str] = {}
+    for base in top_bases[:15]:
+        url = f"https://www.okx.com/api/v5/market/candles?instId={base}-USDT-SWAP&bar=15m&limit=3"
+        res = fetch_json(url, timeout=8)
+        if res and res.get("data") and len(res["data"]) > 0:
+            # Format OKX candle: [ts, open, high, low, close, vol, volCcy, volCcyQuote, confirm]
+            c = res["data"][0]
+            if len(c) >= 5:
+                o_px = safe_float(c[1])
+                h_px = safe_float(c[2])
+                l_px = safe_float(c[3])
+                c_px = safe_float(c[4])
+                total_range = max(h_px - l_px, 1e-12)
+                body_top = max(o_px, c_px)
+                body_bot = min(o_px, c_px)
+                upper_wick_ratio = (h_px - body_top) / total_range
+                lower_wick_ratio = (body_bot - l_px) / total_range
+
+                if upper_wick_ratio >= 0.45:
+                    wick_map[base] = "Upper Wick Rejection"
+                elif lower_wick_ratio >= 0.45:
+                    wick_map[base] = "Lower Wick Support"
+                else:
+                    wick_map[base] = "Normal Candle"
+        time.sleep(0.06)
+    return wick_map
 
 
 def fetch_kucoin_perp() -> Dict[str, Dict[str, Any]]:
@@ -108,18 +163,14 @@ def fetch_kucoin_perp() -> Dict[str, Dict[str, Any]]:
         chg_pct = safe_float(item.get("priceChgPct")) * 100.0
         vol_usdt = safe_float(item.get("turnoverOf24h"))
         fr = safe_float(item.get("fundingFeeRate")) * 100.0
-        oi_val = safe_float(item.get("openInterest")) * last
         if last <= 0:
             continue
-        basis_pct = ((last - index_px) / index_px * 100.0) if index_px > 0 else 0.0
         result[base] = {
             "price": last,
             "index_price": index_px,
             "chg_pct": chg_pct,
             "vol_usdt": vol_usdt,
             "funding_pct": fr,
-            "oi_usdt": oi_val,
-            "basis_pct": basis_pct,
         }
     return result
 
@@ -199,35 +250,33 @@ def evaluate_market_condition(
     volume_ratio: float,
     spread_pct: float,
     chg_pct: float,
+    obi: float,
+    wick_signal: str,
 ) -> Dict[str, Any]:
-    """
-    Menilai kualitas sinyal berdasarkan kondisi pasar perpetual gorengan:
-    - Likuiditas & spread
-    - Konfluensi multi-exchange & spot vs perpetual
-    - Funding rate crowding (risiko long/short squeeze)
-    - Rasio volume & rasio Risk/Reward (RR1)
-    """
     source_count = len(sources)
     risk_dist = abs(entry - sl)
     reward1_dist = abs(tp1 - entry)
     sl_pct = (risk_dist / entry * 100.0) if entry > 0 else 999.0
     rr1 = (reward1_dist / risk_dist) if risk_dist > 0 else 0.0
 
-    # Hitung Market Score (0 - 100) sesuai bobot panduan
-    # 1. Likuiditas & spread (maks 20)
-    if spread_pct <= 0.15:
+    # 1. Likuiditas, spread & OBI (maks 20)
+    obi_aligned = (side == "LONG" and obi >= -0.15) or (side == "SHORT" and obi <= 0.15)
+    if spread_pct <= 0.15 and obi_aligned:
         liq_pts = 20.0
-    elif spread_pct <= 0.40:
+    elif spread_pct <= 0.45:
         liq_pts = 15.0
-    elif spread_pct <= 0.80:
+    elif spread_pct <= 0.90:
         liq_pts = 9.0
     else:
         liq_pts = 3.0
 
-    # 2. Struktur & RR (maks 20)
-    if rr1 >= 1.7 and 2.5 <= sl_pct <= 16.0:
+    # 2. Struktur RR & Candlestick Wick (maks 20)
+    wick_conflict = (side == "LONG" and wick_signal == "Upper Wick Rejection") or (
+        side == "SHORT" and wick_signal == "Lower Wick Support"
+    )
+    if rr1 >= 1.6 and 2.5 <= sl_pct <= 16.0 and not wick_conflict:
         struct_pts = 20.0
-    elif rr1 >= 1.4 and sl_pct <= 20.0:
+    elif rr1 >= 1.35 and sl_pct <= 20.0 and not wick_conflict:
         struct_pts = 15.0
     elif rr1 >= 1.1:
         struct_pts = 10.0
@@ -263,12 +312,13 @@ def evaluate_market_condition(
     else:
         conf_pts = 6.0
 
-    # 6. Katalis / Screening & Kualitas Eksekusi (maks 15)
+    # 6. Screening & konfluensi (maks 15)
     screen_pts = 15.0 if legacy_score >= 280.0 else (11.0 if legacy_score >= 200.0 else 6.0)
 
-    market_score = round(min(100.0, liq_pts + struct_pts + vol_pts + deriv_pts + conf_pts + screen_pts), 1)
+    market_score = round(
+        min(100.0, liq_pts + struct_pts + vol_pts + deriv_pts + conf_pts + screen_pts), 1
+    )
 
-    # Tentukan fase pasar & peringatan kondisi
     warnings: List[str] = []
     if spread_pct > 1.0:
         warnings.append(f"Spread lebar ({spread_pct:.2f}%)")
@@ -278,12 +328,14 @@ def evaluate_market_condition(
         warnings.append(f"Funding tinggi ({funding_pct:+.3f}%), rawan long squeeze")
     if crowded_short:
         warnings.append(f"Funding negatif ({funding_pct:+.3f}%), rawan short squeeze")
+    if wick_conflict:
+        warnings.append(f"{wick_signal} melawan arah {side}")
     if abs(chg_pct) > 50.0:
         warnings.append(f"Pergerakan ekstrem ({chg_pct:+.1f}%)")
     if sl_pct > 22.0:
         warnings.append(f"Volatilitas ekstrem (SL {sl_pct:.1f}%)")
 
-    if abs(chg_pct) >= 35.0 and (crowded_long or abs_gap > 5.0):
+    if abs(chg_pct) >= 35.0 and (crowded_long or abs_gap > 5.0 or wick_signal == "Upper Wick Rejection"):
         market_phase = "Distribution / Overextended"
     elif abs(chg_pct) >= 12.0 and volume_ratio >= 1.5:
         market_phase = "Markup / Momentum"
@@ -292,16 +344,15 @@ def evaluate_market_condition(
     else:
         market_phase = "Accumulation / Early Move"
 
-    # Klasifikasi label kekuatan sinyal murni berdasarkan kondisi pasar
     if warnings or rr1 < 1.1 or market_score < 65.0 or source_count < 4:
         label = "SIGNAL MELEMAH"
         note = warnings[0] if warnings else f"Skor pasar {market_score}/100 • RR1 {rr1:.2f}"
     elif market_score >= 78.0 and source_count >= 5 and rr1 >= 1.5 and not warnings:
         label = "SIGNAL KUAT"
-        note = f"Score {market_score}/100 • RR1 {rr1:.2f} • Gap {spot_perp_gap_pct:+.1f}%"
+        note = f"Score {market_score}/100 • RR1 {rr1:.2f} • OBI {obi:+.2f}"
     else:
         label = "CUKUP KUAT"
-        note = f"Score {market_score}/100 • RR1 {rr1:.2f} (tunggu konfirmasi)"
+        note = f"Score {market_score}/100 • RR1 {rr1:.2f} • OBI {obi:+.2f}"
 
     return {
         "market_score": market_score,
@@ -309,6 +360,8 @@ def evaluate_market_condition(
         "spot_perp_gap_pct": round(spot_perp_gap_pct, 2),
         "volume_ratio": round(volume_ratio, 2),
         "spread_pct": round(spread_pct, 3),
+        "obi": round(obi, 3),
+        "wick_signal": wick_signal,
         "market_phase": market_phase,
         "strength_label": label,
         "strength_note": note,
@@ -322,13 +375,15 @@ def build_signals() -> List[Dict[str, Any]]:
     gt = fetch_geckoterminal_trending()
 
     all_bases = set(okx.keys()) | set(kucoin.keys())
-    # Prioritaskan kandidat untuk pengecekan funding rate OKX bila perlu
-    ranked_for_fr = sorted(
+    ranked_for_detail = sorted(
         all_bases,
         key=lambda b: abs(okx.get(b, {}).get("chg_pct", kucoin.get(b, {}).get("chg_pct", 0.0))),
         reverse=True,
-    )
-    okx_fr_map = fetch_okx_funding_map(ranked_for_fr[:15])
+    )[:15]
+
+    okx_fr_map = fetch_okx_funding_map(ranked_for_detail)
+    okx_obi_map = fetch_okx_orderbook_obi(ranked_for_detail)
+    okx_wick_map = fetch_okx_candle_wick(ranked_for_detail)
 
     now_wita = datetime.now(WITA)
     generated_at = now_wita.strftime("%H:%M:%S")
@@ -348,11 +403,7 @@ def build_signals() -> List[Dict[str, Any]]:
 
         chg_pct = o["chg_pct"] if o else k["chg_pct"]
         vol_usdt = (o["vol_usdt"] if o else 0.0) + (k["vol_usdt"] if k else 0.0)
-        if vol_usdt < 250_000:
-            continue
-
-        # Screening minimal perubahan harga 5% agar fokus pada aset gorengan aktif
-        if abs(chg_pct) < 5.0:
+        if vol_usdt < 250_000 or abs(chg_pct) < 5.0:
             continue
 
         side = "LONG" if chg_pct >= 0 else "SHORT"
@@ -372,7 +423,6 @@ def build_signals() -> List[Dict[str, Any]]:
             sources.append("GeckoTerminal")
             score += 35.0
 
-        # Screening label momentum & aliran pasar (tetap dipertahankan)
         if abs(chg_pct) >= 7.0:
             sources.append("TV-EMA")
             score += 40.0
@@ -389,14 +439,12 @@ def build_signals() -> List[Dict[str, Any]]:
             sources.append("Bubblemaps-Check")
             score += 36.0
 
-        # Bonus volatilitas terukur (tidak mengejar pump terlalu ekstrem > 60%)
         abs_chg = abs(chg_pct)
         if 8.0 <= abs_chg <= 35.0:
             score += 20.0
         elif abs_chg > 50.0:
             score -= 25.0
 
-        # Hitung Spot vs Perpetual gap (%)
         spot_price = 0.0
         if c and c.get("price", 0.0) > 0:
             spot_price = c["price"]
@@ -406,14 +454,10 @@ def build_signals() -> List[Dict[str, Any]]:
         spot_perp_gap_pct = (
             ((perp_price - spot_price) / spot_price * 100.0) if spot_price > 0 else 0.0
         )
+        funding_pct = okx_fr_map.get(base, k["funding_pct"] if k else 0.0)
+        obi = okx_obi_map.get(base, 0.0)
+        wick_signal = okx_wick_map.get(base, "Normal Candle")
 
-        # Funding rate (%)
-        funding_pct = okx_fr_map.get(
-            base,
-            k["funding_pct"] if k else 0.0,
-        )
-
-        # Volume ratio (estimasi ekspansi volume)
         if g and g.get("vol_ratio", 0.0) > 0:
             volume_ratio = g["vol_ratio"]
         else:
@@ -422,7 +466,6 @@ def build_signals() -> List[Dict[str, Any]]:
         spread_pct = o["spread_pct"] if o else 0.12
         range_pct = o["range_pct"] if o else max(8.0, min(28.0, abs_chg * 0.85))
 
-        # Hitung level Entry, SL, TP1, TP2 berbasis volatilitas wajar (RR1 ~ 1.55, RR2 ~ 2.5)
         sl_ratio = min(0.16, max(0.065, (range_pct / 100.0) * 0.45))
         if side == "LONG":
             entry = perp_price
@@ -447,6 +490,8 @@ def build_signals() -> List[Dict[str, Any]]:
             volume_ratio=volume_ratio,
             spread_pct=spread_pct,
             chg_pct=chg_pct,
+            obi=obi,
+            wick_signal=wick_signal,
         )
 
         candidates.append(
