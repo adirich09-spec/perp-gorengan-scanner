@@ -1,5 +1,6 @@
 import json
 import math
+import os
 import time
 from datetime import datetime, timezone, timedelta
 from typing import Any, Dict, List, Optional
@@ -8,7 +9,7 @@ import urllib.request
 WITA = timezone(timedelta(hours=8))
 
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (compatible; PerpScanner/2.1)",
+    "User-Agent": "Mozilla/5.0 (compatible; PerpScanner/2.2)",
     "Accept": "application/json",
 }
 
@@ -39,6 +40,23 @@ def normalize_base_symbol(raw_symbol: str) -> str:
         if s.endswith(suffix):
             s = s[: -len(suffix)]
     return "".join(ch for ch in s if ch.isalnum())
+
+
+def load_previous_signals(path: str = "signals.json") -> Dict[str, Dict[str, Any]]:
+    if not os.path.exists(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, list):
+            return {}
+        prev_map: Dict[str, Dict[str, Any]] = {}
+        for row in data:
+            if isinstance(row, dict) and row.get("symbol"):
+                prev_map[str(row["symbol"]).upper()] = row
+        return prev_map
+    except Exception:
+        return {}
 
 
 def fetch_okx_perp() -> Dict[str, Dict[str, Any]]:
@@ -78,24 +96,42 @@ def fetch_okx_perp() -> Dict[str, Dict[str, Any]]:
 
 def fetch_okx_funding_map(top_bases: List[str]) -> Dict[str, float]:
     funding_map: Dict[str, float] = {}
-    for base in top_bases[:15]:
+    for base in top_bases:
         url = f"https://www.okx.com/api/v5/public/funding-rate?instId={base}-USDT-SWAP"
         res = fetch_json(url, timeout=8)
         if res and res.get("data"):
             fr = safe_float(res["data"][0].get("fundingRate"), 0.0) * 100.0
             funding_map[base] = fr
-        time.sleep(0.06)
+        time.sleep(0.05)
     return funding_map
 
 
+def fetch_okx_oi_map(top_bases: List[str], perp_prices: Dict[str, float]) -> Dict[str, float]:
+    """
+    Mengambil estimasi nilai Open Interest (USD/USDT) pada OKX SWAP.
+    """
+    oi_map: Dict[str, float] = {}
+    for base in top_bases:
+        px = perp_prices.get(base, 0.0)
+        if px <= 0:
+            continue
+        url = f"https://www.okx.com/api/v5/public/open-interest?instId={base}-USDT-SWAP"
+        res = fetch_json(url, timeout=8)
+        if res and res.get("data"):
+            row = res["data"][0]
+            oi_ccy = safe_float(row.get("oiCcy"))
+            oi_usd = safe_float(row.get("oiUsd"))
+            if oi_usd > 0:
+                oi_map[base] = oi_usd
+            elif oi_ccy > 0:
+                oi_map[base] = oi_ccy * px
+        time.sleep(0.05)
+    return oi_map
+
+
 def fetch_okx_orderbook_obi(top_bases: List[str]) -> Dict[str, float]:
-    """
-    Menghitung Order Book Imbalance (OBI) = (Bid - Ask) / (Bid + Ask)
-    pada 20 level teratas OKX SWAP. Nilai mendekati +1 = tekanan bid besar,
-    mendekati -1 = tekanan ask besar.
-    """
     obi_map: Dict[str, float] = {}
-    for base in top_bases[:15]:
+    for base in top_bases:
         url = f"https://www.okx.com/api/v5/market/books?instId={base}-USDT-SWAP&sz=20"
         res = fetch_json(url, timeout=8)
         if res and res.get("data"):
@@ -107,27 +143,33 @@ def fetch_okx_orderbook_obi(top_bases: List[str]) -> Dict[str, float]:
             total = bid_notional + ask_notional
             if total > 0:
                 obi_map[base] = round((bid_notional - ask_notional) / total, 3)
-        time.sleep(0.06)
+        time.sleep(0.05)
     return obi_map
 
 
 def fetch_okx_candle_wick(top_bases: List[str]) -> Dict[str, str]:
     """
-    Membaca candle 15m terakhir dari OKX untuk mendeteksi upper wick / lower wick
-    yang sering muncul saat fase distribusi atau pullback/sweep.
+    Mengutamakan candle 15m yang sudah tertutup (confirm == "1") agar sinyal wick
+    tidak berubah-ubah akibat candle yang masih berjalan.
     """
     wick_map: Dict[str, str] = {}
-    for base in top_bases[:15]:
-        url = f"https://www.okx.com/api/v5/market/candles?instId={base}-USDT-SWAP&bar=15m&limit=3"
+    for base in top_bases:
+        url = f"https://www.okx.com/api/v5/market/candles?instId={base}-USDT-SWAP&bar=15m&limit=4"
         res = fetch_json(url, timeout=8)
         if res and res.get("data") and len(res["data"]) > 0:
-            # Format OKX candle: [ts, open, high, low, close, vol, volCcy, volCcyQuote, confirm]
-            c = res["data"][0]
-            if len(c) >= 5:
-                o_px = safe_float(c[1])
-                h_px = safe_float(c[2])
-                l_px = safe_float(c[3])
-                c_px = safe_float(c[4])
+            candles = res["data"]
+            closed_candle = None
+            for c in candles:
+                if len(c) >= 9 and str(c[8]) == "1":
+                    closed_candle = c
+                    break
+            chosen = closed_candle if closed_candle is not None else candles[min(1, len(candles) - 1)]
+
+            if len(chosen) >= 5:
+                o_px = safe_float(chosen[1])
+                h_px = safe_float(chosen[2])
+                l_px = safe_float(chosen[3])
+                c_px = safe_float(chosen[4])
                 total_range = max(h_px - l_px, 1e-12)
                 body_top = max(o_px, c_px)
                 body_bot = min(o_px, c_px)
@@ -140,7 +182,7 @@ def fetch_okx_candle_wick(top_bases: List[str]) -> Dict[str, str]:
                     wick_map[base] = "Lower Wick Support"
                 else:
                     wick_map[base] = "Normal Candle"
-        time.sleep(0.06)
+        time.sleep(0.05)
     return wick_map
 
 
@@ -252,6 +294,8 @@ def evaluate_market_condition(
     chg_pct: float,
     obi: float,
     wick_signal: str,
+    oi_change_pct: float,
+    has_spot_ref: bool,
 ) -> Dict[str, Any]:
     source_count = len(sources)
     risk_dist = abs(entry - sl)
@@ -293,19 +337,25 @@ def evaluate_market_condition(
     else:
         vol_pts = 5.0
 
-    # 4. Funding Rate & risiko squeeze (maks 15)
+    # 4. Funding Rate & OI dynamics (maks 15)
     crowded_long = side == "LONG" and funding_pct >= 0.08
     crowded_short = side == "SHORT" and funding_pct <= -0.08
+    oi_supports_move = (chg_pct >= 0 and oi_change_pct >= 0) or (chg_pct < 0 and oi_change_pct >= 0)
     if crowded_long or crowded_short:
         deriv_pts = 4.0
-    elif abs(funding_pct) <= 0.04:
+    elif abs(funding_pct) <= 0.04 and oi_supports_move:
         deriv_pts = 15.0
+    elif oi_supports_move:
+        deriv_pts = 12.0
     else:
-        deriv_pts = 10.0
+        deriv_pts = 8.0
 
     # 5. Konfirmasi spot & multi-exchange (maks 15)
     abs_gap = abs(spot_perp_gap_pct)
-    if source_count >= 6 and abs_gap <= 2.5:
+    fake_pump_suspected = side == "LONG" and spot_perp_gap_pct > 6.0 and chg_pct > 15.0
+    if fake_pump_suspected:
+        conf_pts = 3.0
+    elif source_count >= 6 and abs_gap <= 2.5 and has_spot_ref:
         conf_pts = 15.0
     elif source_count >= 4 and abs_gap <= 5.0:
         conf_pts = 11.0
@@ -321,8 +371,10 @@ def evaluate_market_condition(
 
     warnings: List[str] = []
     if spread_pct > 1.0:
-        warnings.append(f"Spread lebar ({spread_pct:.2f}%)")
-    if abs_gap > 5.0:
+        warnings.append(f"NO TRADE: Spread lebar ({spread_pct:.2f}%)")
+    if fake_pump_suspected:
+        warnings.append(f"NO TRADE: Indikasi fake pump (gap spot {spot_perp_gap_pct:+.1f}%)")
+    elif abs_gap > 5.0:
         warnings.append(f"Spot tertinggal (gap {spot_perp_gap_pct:+.1f}%)")
     if crowded_long:
         warnings.append(f"Funding tinggi ({funding_pct:+.3f}%), rawan long squeeze")
@@ -331,13 +383,13 @@ def evaluate_market_condition(
     if wick_conflict:
         warnings.append(f"{wick_signal} melawan arah {side}")
     if abs(chg_pct) > 50.0:
-        warnings.append(f"Pergerakan ekstrem ({chg_pct:+.1f}%)")
+        warnings.append(f"NO TRADE: Pergerakan ekstrem ({chg_pct:+.1f}%)")
     if sl_pct > 22.0:
         warnings.append(f"Volatilitas ekstrem (SL {sl_pct:.1f}%)")
 
-    if abs(chg_pct) >= 35.0 and (crowded_long or abs_gap > 5.0 or wick_signal == "Upper Wick Rejection"):
+    if abs(chg_pct) >= 35.0 and (crowded_long or fake_pump_suspected or wick_signal == "Upper Wick Rejection"):
         market_phase = "Distribution / Overextended"
-    elif abs(chg_pct) >= 12.0 and volume_ratio >= 1.5:
+    elif abs(chg_pct) >= 12.0 and volume_ratio >= 1.5 and oi_change_pct >= 0:
         market_phase = "Markup / Momentum"
     elif side == "SHORT" and chg_pct < -8.0:
         market_phase = "Markdown / Breakdown"
@@ -361,6 +413,7 @@ def evaluate_market_condition(
         "volume_ratio": round(volume_ratio, 2),
         "spread_pct": round(spread_pct, 3),
         "obi": round(obi, 3),
+        "oi_change_pct": round(oi_change_pct, 2),
         "wick_signal": wick_signal,
         "market_phase": market_phase,
         "strength_label": label,
@@ -369,21 +422,38 @@ def evaluate_market_condition(
 
 
 def build_signals() -> List[Dict[str, Any]]:
+    prev_map = load_previous_signals("signals.json")
     okx = fetch_okx_perp()
     kucoin = fetch_kucoin_perp()
     cg = fetch_coingecko_spot()
     gt = fetch_geckoterminal_trending()
 
     all_bases = set(okx.keys()) | set(kucoin.keys())
-    ranked_for_detail = sorted(
-        all_bases,
-        key=lambda b: abs(okx.get(b, {}).get("chg_pct", kucoin.get(b, {}).get("chg_pct", 0.0))),
-        reverse=True,
-    )[:15]
 
-    okx_fr_map = fetch_okx_funding_map(ranked_for_detail)
-    okx_obi_map = fetch_okx_orderbook_obi(ranked_for_detail)
-    okx_wick_map = fetch_okx_candle_wick(ranked_for_detail)
+    # Seleksi kandidat awal berbasis kombinasi momentum harga + likuiditas/volume + spot/DEX
+    pre_scored: List[tuple[float, str]] = []
+    for base in all_bases:
+        o = okx.get(base)
+        k = kucoin.get(base)
+        perp_price = o["price"] if o else k["price"]
+        if perp_price <= 0:
+            continue
+        chg_pct = o["chg_pct"] if o else k["chg_pct"]
+        vol_usdt = (o["vol_usdt"] if o else 0.0) + (k["vol_usdt"] if k else 0.0)
+        if vol_usdt < 250_000 or abs(chg_pct) < 5.0:
+            continue
+        confluence_bonus = (25.0 if o and k else 0.0) + (15.0 if base in cg else 0.0) + (15.0 if base in gt else 0.0)
+        rank_score = abs(chg_pct) * 1.4 + math.log10(max(vol_usdt, 10.0)) * 8.0 + confluence_bonus
+        pre_scored.append((rank_score, base))
+
+    pre_scored.sort(key=lambda x: x[0], reverse=True)
+    detail_bases = [b for _, b in pre_scored[:20]]
+    perp_prices = {b: (okx[b]["price"] if b in okx else kucoin[b]["price"]) for b in detail_bases}
+
+    okx_fr_map = fetch_okx_funding_map(detail_bases)
+    okx_obi_map = fetch_okx_orderbook_obi(detail_bases)
+    okx_wick_map = fetch_okx_candle_wick(detail_bases)
+    okx_oi_map = fetch_okx_oi_map(detail_bases, perp_prices)
 
     now_wita = datetime.now(WITA)
     generated_at = now_wita.strftime("%H:%M:%S")
@@ -391,20 +461,15 @@ def build_signals() -> List[Dict[str, Any]]:
 
     candidates: List[Dict[str, Any]] = []
 
-    for base in all_bases:
+    for _, base in pre_scored:
         o = okx.get(base)
         k = kucoin.get(base)
         c = cg.get(base)
         g = gt.get(base)
 
         perp_price = o["price"] if o else k["price"]
-        if perp_price <= 0:
-            continue
-
         chg_pct = o["chg_pct"] if o else k["chg_pct"]
         vol_usdt = (o["vol_usdt"] if o else 0.0) + (k["vol_usdt"] if k else 0.0)
-        if vol_usdt < 250_000 or abs(chg_pct) < 5.0:
-            continue
 
         side = "LONG" if chg_pct >= 0 else "SHORT"
         sources: List[str] = []
@@ -446,10 +511,13 @@ def build_signals() -> List[Dict[str, Any]]:
             score -= 25.0
 
         spot_price = 0.0
+        has_spot_ref = False
         if c and c.get("price", 0.0) > 0:
             spot_price = c["price"]
+            has_spot_ref = True
         elif k and k.get("index_price", 0.0) > 0:
             spot_price = k["index_price"]
+            has_spot_ref = True
 
         spot_perp_gap_pct = (
             ((perp_price - spot_price) / spot_price * 100.0) if spot_price > 0 else 0.0
@@ -457,6 +525,17 @@ def build_signals() -> List[Dict[str, Any]]:
         funding_pct = okx_fr_map.get(base, k["funding_pct"] if k else 0.0)
         obi = okx_obi_map.get(base, 0.0)
         wick_signal = okx_wick_map.get(base, "Normal Candle")
+
+        # Hitung perubahan OI dibanding putaran sebelumnya jika tersedia
+        symbol_str = f"{base}USDT"
+        prev_row = prev_map.get(symbol_str, {})
+        prev_oi_usd = safe_float(prev_row.get("oi_usd"), 0.0)
+        curr_oi_usd = okx_oi_map.get(base, prev_oi_usd)
+        oi_change_pct = (
+            ((curr_oi_usd - prev_oi_usd) / prev_oi_usd * 100.0)
+            if (prev_oi_usd > 0 and curr_oi_usd > 0)
+            else 0.0
+        )
 
         if g and g.get("vol_ratio", 0.0) > 0:
             volume_ratio = g["vol_ratio"]
@@ -466,7 +545,8 @@ def build_signals() -> List[Dict[str, Any]]:
         spread_pct = o["spread_pct"] if o else 0.12
         range_pct = o["range_pct"] if o else max(8.0, min(28.0, abs_chg * 0.85))
 
-        sl_ratio = min(0.16, max(0.065, (range_pct / 100.0) * 0.45))
+        # Penyesuaian SL berbasis volatilitas range agar tidak terlalu sempit maupun ekstrem
+        sl_ratio = min(0.16, max(0.06, (range_pct / 100.0) * 0.42))
         if side == "LONG":
             entry = perp_price
             sl = entry * (1.0 - sl_ratio)
@@ -492,11 +572,13 @@ def build_signals() -> List[Dict[str, Any]]:
             chg_pct=chg_pct,
             obi=obi,
             wick_signal=wick_signal,
+            oi_change_pct=oi_change_pct,
+            has_spot_ref=has_spot_ref,
         )
 
         candidates.append(
             {
-                "symbol": f"{base}USDT",
+                "symbol": symbol_str,
                 "side": side,
                 "score": round(score, 2),
                 "sources": "+".join(sources),
@@ -506,6 +588,7 @@ def build_signals() -> List[Dict[str, Any]]:
                 "tp2": round(tp2, 6),
                 "generated_at": generated_at,
                 "generated_at_iso": generated_at_iso,
+                "oi_usd": round(curr_oi_usd, 2),
                 **market_eval,
             }
         )
