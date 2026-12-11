@@ -3,13 +3,13 @@ import math
 import os
 import time
 from datetime import datetime, timezone, timedelta
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 import urllib.request
 
 WITA = timezone(timedelta(hours=8))
 
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (compatible; PerpScanner/2.2)",
+    "User-Agent": "Mozilla/5.0 (compatible; PerpScanner/2.3)",
     "Accept": "application/json",
 }
 
@@ -107,9 +107,6 @@ def fetch_okx_funding_map(top_bases: List[str]) -> Dict[str, float]:
 
 
 def fetch_okx_oi_map(top_bases: List[str], perp_prices: Dict[str, float]) -> Dict[str, float]:
-    """
-    Mengambil estimasi nilai Open Interest (USD/USDT) pada OKX SWAP.
-    """
     oi_map: Dict[str, float] = {}
     for base in top_bases:
         px = perp_prices.get(base, 0.0)
@@ -147,41 +144,49 @@ def fetch_okx_orderbook_obi(top_bases: List[str]) -> Dict[str, float]:
     return obi_map
 
 
+def _classify_wick(candle: List[Any]) -> str:
+    o_px = safe_float(candle[1])
+    h_px = safe_float(candle[2])
+    l_px = safe_float(candle[3])
+    c_px = safe_float(candle[4])
+    total_range = max(h_px - l_px, 1e-12)
+    body_top = max(o_px, c_px)
+    body_bot = min(o_px, c_px)
+    upper_wick_ratio = (h_px - body_top) / total_range
+    lower_wick_ratio = (body_bot - l_px) / total_range
+
+    if upper_wick_ratio >= 0.45:
+        return "Upper Wick Rejection"
+    if lower_wick_ratio >= 0.45:
+        return "Lower Wick Support"
+    return "Normal Candle"
+
+
 def fetch_okx_candle_wick(top_bases: List[str]) -> Dict[str, str]:
     """
-    Mengutamakan candle 15m yang sudah tertutup (confirm == "1") agar sinyal wick
-    tidak berubah-ubah akibat candle yang masih berjalan.
+    Mengevaluasi 2 candle 15m tertutup terakhir (confirm == "1") agar sinyal wick
+    lebih stabil dan tidak gampang berubah akibat noise sesaat.
     """
     wick_map: Dict[str, str] = {}
     for base in top_bases:
-        url = f"https://www.okx.com/api/v5/market/candles?instId={base}-USDT-SWAP&bar=15m&limit=4"
+        url = f"https://www.okx.com/api/v5/market/candles?instId={base}-USDT-SWAP&bar=15m&limit=5"
         res = fetch_json(url, timeout=8)
         if res and res.get("data") and len(res["data"]) > 0:
-            candles = res["data"]
-            closed_candle = None
-            for c in candles:
-                if len(c) >= 9 and str(c[8]) == "1":
-                    closed_candle = c
-                    break
-            chosen = closed_candle if closed_candle is not None else candles[min(1, len(candles) - 1)]
-
-            if len(chosen) >= 5:
-                o_px = safe_float(chosen[1])
-                h_px = safe_float(chosen[2])
-                l_px = safe_float(chosen[3])
-                c_px = safe_float(chosen[4])
-                total_range = max(h_px - l_px, 1e-12)
-                body_top = max(o_px, c_px)
-                body_bot = min(o_px, c_px)
-                upper_wick_ratio = (h_px - body_top) / total_range
-                lower_wick_ratio = (body_bot - l_px) / total_range
-
-                if upper_wick_ratio >= 0.45:
-                    wick_map[base] = "Upper Wick Rejection"
-                elif lower_wick_ratio >= 0.45:
-                    wick_map[base] = "Lower Wick Support"
+            closed = [c for c in res["data"] if len(c) >= 9 and str(c[8]) == "1"]
+            if len(closed) >= 2:
+                w1 = _classify_wick(closed[0])
+                w2 = _classify_wick(closed[1])
+                if w1 == "Upper Wick Rejection" and w2 == "Upper Wick Rejection":
+                    wick_map[base] = "Double Upper Wick (Distribusi)"
+                elif w1 == "Lower Wick Support" and w2 == "Lower Wick Support":
+                    wick_map[base] = "Double Lower Wick (Support)"
                 else:
-                    wick_map[base] = "Normal Candle"
+                    wick_map[base] = w1
+            elif len(closed) == 1:
+                wick_map[base] = _classify_wick(closed[0])
+            else:
+                fallback = res["data"][min(1, len(res["data"]) - 1)]
+                wick_map[base] = _classify_wick(fallback)
         time.sleep(0.05)
     return wick_map
 
@@ -287,6 +292,7 @@ def evaluate_market_condition(
     entry: float,
     sl: float,
     tp1: float,
+    tp2: float,
     funding_pct: float,
     spot_perp_gap_pct: float,
     volume_ratio: float,
@@ -300,8 +306,10 @@ def evaluate_market_condition(
     source_count = len(sources)
     risk_dist = abs(entry - sl)
     reward1_dist = abs(tp1 - entry)
+    reward2_dist = abs(tp2 - entry)
     sl_pct = (risk_dist / entry * 100.0) if entry > 0 else 999.0
     rr1 = (reward1_dist / risk_dist) if risk_dist > 0 else 0.0
+    rr2 = (reward2_dist / risk_dist) if risk_dist > 0 else 0.0
 
     # 1. Likuiditas, spread & OBI (maks 20)
     obi_aligned = (side == "LONG" and obi >= -0.15) or (side == "SHORT" and obi <= 0.15)
@@ -315,12 +323,13 @@ def evaluate_market_condition(
         liq_pts = 3.0
 
     # 2. Struktur RR & Candlestick Wick (maks 20)
-    wick_conflict = (side == "LONG" and wick_signal == "Upper Wick Rejection") or (
-        side == "SHORT" and wick_signal == "Lower Wick Support"
-    )
-    if rr1 >= 1.6 and 2.5 <= sl_pct <= 16.0 and not wick_conflict:
+    has_upper_wick = "Upper Wick" in wick_signal
+    has_lower_wick = "Lower Wick" in wick_signal
+    wick_conflict = (side == "LONG" and has_upper_wick) or (side == "SHORT" and has_lower_wick)
+
+    if rr1 >= 1.5 and 2.5 <= sl_pct <= 16.0 and not wick_conflict:
         struct_pts = 20.0
-    elif rr1 >= 1.35 and sl_pct <= 20.0 and not wick_conflict:
+    elif rr1 >= 1.3 and sl_pct <= 20.0 and not wick_conflict:
         struct_pts = 15.0
     elif rr1 >= 1.1:
         struct_pts = 10.0
@@ -340,8 +349,10 @@ def evaluate_market_condition(
     # 4. Funding Rate & OI dynamics (maks 15)
     crowded_long = side == "LONG" and funding_pct >= 0.08
     crowded_short = side == "SHORT" and funding_pct <= -0.08
-    oi_supports_move = (chg_pct >= 0 and oi_change_pct >= 0) or (chg_pct < 0 and oi_change_pct >= 0)
-    if crowded_long or crowded_short:
+    short_covering_risk = side == "LONG" and chg_pct > 10.0 and oi_change_pct < -3.0
+    oi_supports_move = oi_change_pct >= -1.0
+
+    if crowded_long or crowded_short or short_covering_risk:
         deriv_pts = 4.0
     elif abs(funding_pct) <= 0.04 and oi_supports_move:
         deriv_pts = 15.0
@@ -380,6 +391,8 @@ def evaluate_market_condition(
         warnings.append(f"Funding tinggi ({funding_pct:+.3f}%), rawan long squeeze")
     if crowded_short:
         warnings.append(f"Funding negatif ({funding_pct:+.3f}%), rawan short squeeze")
+    if short_covering_risk:
+        warnings.append(f"OI turun ({oi_change_pct:+.1f}%) saat naik, rawan short covering")
     if wick_conflict:
         warnings.append(f"{wick_signal} melawan arah {side}")
     if abs(chg_pct) > 50.0:
@@ -387,9 +400,9 @@ def evaluate_market_condition(
     if sl_pct > 22.0:
         warnings.append(f"Volatilitas ekstrem (SL {sl_pct:.1f}%)")
 
-    if abs(chg_pct) >= 35.0 and (crowded_long or fake_pump_suspected or wick_signal == "Upper Wick Rejection"):
+    if abs(chg_pct) >= 35.0 and (crowded_long or fake_pump_suspected or has_upper_wick):
         market_phase = "Distribution / Overextended"
-    elif abs(chg_pct) >= 12.0 and volume_ratio >= 1.5 and oi_change_pct >= 0:
+    elif abs(chg_pct) >= 12.0 and volume_ratio >= 1.5 and oi_change_pct >= -1.0:
         market_phase = "Markup / Momentum"
     elif side == "SHORT" and chg_pct < -8.0:
         market_phase = "Markdown / Breakdown"
@@ -414,6 +427,8 @@ def evaluate_market_condition(
         "spread_pct": round(spread_pct, 3),
         "obi": round(obi, 3),
         "oi_change_pct": round(oi_change_pct, 2),
+        "rr1": round(rr1, 2),
+        "rr2": round(rr2, 2),
         "wick_signal": wick_signal,
         "market_phase": market_phase,
         "strength_label": label,
@@ -430,8 +445,7 @@ def build_signals() -> List[Dict[str, Any]]:
 
     all_bases = set(okx.keys()) | set(kucoin.keys())
 
-    # Seleksi kandidat awal berbasis kombinasi momentum harga + likuiditas/volume + spot/DEX
-    pre_scored: List[tuple[float, str]] = []
+    pre_scored: List[Tuple[float, str]] = []
     for base in all_bases:
         o = okx.get(base)
         k = kucoin.get(base)
@@ -442,7 +456,11 @@ def build_signals() -> List[Dict[str, Any]]:
         vol_usdt = (o["vol_usdt"] if o else 0.0) + (k["vol_usdt"] if k else 0.0)
         if vol_usdt < 250_000 or abs(chg_pct) < 5.0:
             continue
-        confluence_bonus = (25.0 if o and k else 0.0) + (15.0 if base in cg else 0.0) + (15.0 if base in gt else 0.0)
+        confluence_bonus = (
+            (25.0 if o and k else 0.0)
+            + (15.0 if base in cg else 0.0)
+            + (15.0 if base in gt else 0.0)
+        )
         rank_score = abs(chg_pct) * 1.4 + math.log10(max(vol_usdt, 10.0)) * 8.0 + confluence_bonus
         pre_scored.append((rank_score, base))
 
@@ -526,7 +544,6 @@ def build_signals() -> List[Dict[str, Any]]:
         obi = okx_obi_map.get(base, 0.0)
         wick_signal = okx_wick_map.get(base, "Normal Candle")
 
-        # Hitung perubahan OI dibanding putaran sebelumnya jika tersedia
         symbol_str = f"{base}USDT"
         prev_row = prev_map.get(symbol_str, {})
         prev_oi_usd = safe_float(prev_row.get("oi_usd"), 0.0)
@@ -545,7 +562,6 @@ def build_signals() -> List[Dict[str, Any]]:
         spread_pct = o["spread_pct"] if o else 0.12
         range_pct = o["range_pct"] if o else max(8.0, min(28.0, abs_chg * 0.85))
 
-        # Penyesuaian SL berbasis volatilitas range agar tidak terlalu sempit maupun ekstrem
         sl_ratio = min(0.16, max(0.06, (range_pct / 100.0) * 0.42))
         if side == "LONG":
             entry = perp_price
@@ -565,6 +581,7 @@ def build_signals() -> List[Dict[str, Any]]:
             entry=entry,
             sl=sl,
             tp1=tp1,
+            tp2=tp2,
             funding_pct=funding_pct,
             spot_perp_gap_pct=spot_perp_gap_pct,
             volume_ratio=volume_ratio,
